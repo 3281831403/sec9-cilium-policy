@@ -37,7 +37,10 @@ def rule_text(rule):
 def entry_text(rule):
     effect, selector, ports = rule
     pairs = ",".join("%s=%s" % item for item in sorted(selector))
-    spans = ",".join("%s:%d-%d" % item for item in sorted(ports))
+    spans = ",".join(
+        "%s:%d" % (proto, low) if low == high else "%s:%d-%d" % (proto, low, high)
+        for proto, low, high in sorted(ports)
+    )
     return effect + "|" + pairs + "|" + spans
 
 

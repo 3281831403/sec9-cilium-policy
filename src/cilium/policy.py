@@ -1,12 +1,13 @@
 """Cilium style endpoint policy: selectors, ports, verdicts and enforcement.
 
-A policy is a semicolon separated ``key=value`` list.  The rule list holds
-entries written ``effect:selector|ports``.  A selector is a comma separated
-``key=value`` list where ``*`` is a wildcard on either side.  Ports are
-``PROTO:port`` or ``PROTO:low-high`` with an inclusive range.
+A policy is a newline separated ``key=value`` document with at most four
+fields.  Each rule is an ``effect|selector|ports`` triple (the legacy
+``effect:selector|ports`` spelling is accepted as well).  A selector is a
+comma separated ``key=value`` list where a ``*`` value matches anything.
+Ports are ``PROTO:port`` or ``PROTO:low-high`` with an inclusive range.
 
-``evaluate`` walks parse, direction, digest, identity, endpoint, port, rules
-and settle in that order, so a failure never publishes a later marker.
+``evaluate`` walks parse, direction, digest, identity, endpoint, port, rules,
+state and settle in that order, so a failure never publishes a later marker.
 """
 
 from __future__ import annotations
@@ -16,11 +17,11 @@ import hmac
 import re
 
 VERSION = "1"
-MAX_ENTRIES = 12
+MAX_ENTRIES = 8
 MAX_LABELS = 6
 MAX_PORTS = 6
 MAX_FIELDS = 4
-MAX_LABEL = 253
+MAX_LABEL = 63
 DIRECTIONS = ("ingress", "egress")
 PROTOS = ("TCP", "UDP", "SCTP")
 EFFECTS = ("allow", "deny")
@@ -59,7 +60,7 @@ def parse_selector(text):
     for part in text.split(","):
         pair = part.strip()
         key, separator, value = pair.partition("=")
-        key = key.strip()
+        key = key.strip().lower()
         value = value.strip()
         if not separator or not key or not value:
             raise ValueError(_ERROR)
@@ -125,9 +126,17 @@ def parse_policy(text):
         raise ValueError(_ERROR)
     rules = []
     for item in raw:
-        head, separator, port_text = item.partition("|")
-        effect, colon, selector_text = head.partition(":")
-        if not separator or not colon or effect not in EFFECTS:
+        segments = [segment.strip() for segment in item.split("|")]
+        if len(segments) == 3:
+            effect, selector_text, port_text = segments
+        elif len(segments) == 2:
+            head, port_text = segments
+            effect, colon, selector_text = head.partition(":")
+            if not colon:
+                raise ValueError(_ERROR)
+        else:
+            raise ValueError(_ERROR)
+        if effect not in EFFECTS:
             raise ValueError(_ERROR)
         rule = {
             "effect": effect,
@@ -161,6 +170,8 @@ def normalize_identity(identity):
     for part in (namespace, name):
         if not 1 <= len(part) <= MAX_LABEL:
             raise ValueError(_ERROR)
+        if part[0] == "-" or part[-1] == "-":
+            raise ValueError(_ERROR)
         if not set(part) <= _NAME_CHARS:
             raise ValueError(_ERROR)
     return namespace + "/" + name
@@ -175,7 +186,7 @@ def endpoint_match(selector, labels):
             continue
         if key not in labels:
             return False
-        if labels[key] != value:
+        if value != "*" and labels[key] != value:
             return False
     return True
 
@@ -192,7 +203,7 @@ def decide(policy, labels, proto, port):
     if not 1 <= port <= 65535:
         raise ValueError(_ERROR)
     denied = False
-    allowed = False
+    matched = False
     for rule in policy["rules"]:
         if not endpoint_match(rule["selector"], labels):
             continue
@@ -203,25 +214,27 @@ def decide(policy, labels, proto, port):
                 break
         if not covered:
             continue
+        matched = True
         if rule["effect"] == "deny":
             denied = True
-        else:
-            allowed = True
-    if denied:
+    if denied or not matched:
         return "deny"
     return "allow"
 
 
 def _entry_text(rule):
     selector = ",".join(key + "=" + value for key, value in rule["selector"])
-    ports = ",".join("%s:%d-%d" % item for item in rule["ports"])
+    ports = ",".join(
+        ("%s:%d" % (proto, low)) if low == high else ("%s:%d-%d" % (proto, low, high))
+        for proto, low, high in rule["ports"]
+    )
     return rule["effect"] + "|" + selector + "|" + ports
 
 
 def policy_digest(policy):
     """Return the order independent SHA-256 of the whole policy."""
     parts = ["direction=" + policy["direction"]]
-    parts.extend(_entry_text(rule) for rule in policy["rules"])
+    parts.extend(sorted(_entry_text(rule) for rule in policy["rules"]))
     return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
 
 
@@ -232,7 +245,7 @@ def verify_digest(policy, digest):
     given = digest.strip().lower()
     if len(given) != 64 or not set(given) <= _HEX:
         return False
-    return hmac.compare_digest(given[:32], policy_digest(policy)[:32])
+    return hmac.compare_digest(given, policy_digest(policy))
 
 
 def apply_state(state, event):
@@ -240,7 +253,7 @@ def apply_state(state, event):
     if state not in STATES or event not in EVENTS:
         raise ValueError(_ERROR)
     if state in TERMINAL:
-        return "draft"
+        raise ValueError(_ERROR)
     try:
         return _TRANSITIONS[(state, event)]
     except KeyError:
